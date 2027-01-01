@@ -8,10 +8,43 @@
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #1d2147; }
   canvas { display: block; width: 100%; height: 100%; cursor: none; touch-action: none; }
+
+  /* Leaderboard card, shown next to the end screen */
+  #board { position: absolute; left: 0; top: 0; width: 308px; height: 640px; box-sizing: border-box; padding: 16px;
+    transform-origin: 0 0; background: #fff6e6; color: #1d2147; border-radius: 16px; font: 700 15px/1.3 Arial, sans-serif; }
+  #board[hidden] { display: none; }
+  #board label, #board h2 { display: block; margin: 0 0 8px; font: 900 19px/1.2 'Arial Black', Arial, sans-serif; }
+  #board form { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+  #board label { width: 100%; margin: 0; }
+  #board input { flex: 1; min-width: 0; height: 42px; box-sizing: border-box; padding: 0 10px; font: 700 16px Arial, sans-serif;
+    color: #1d2147; background: #ffffff; border: 2px solid #1d2147; border-radius: 10px; }
+  #board button { height: 42px; padding: 0 16px; font: 900 16px 'Arial Black', Arial, sans-serif; color: #ffffff;
+    background: #d4213d; border: 0; border-radius: 10px; cursor: pointer; }
+  #board button:disabled { background: #7d7486; cursor: default; }
+  #board p { margin: 8px 0; }
+  #board .hint { font-size: 13px; font-weight: 400; }
+  #saveMessage { min-height: 40px; color: #a6142e; }
+  #topTen { list-style: none; margin: 0; padding: 0; }
+  #topTen li { display: flex; gap: 8px; padding: 6px 0; border-top: 1px solid #e4cfae; }
+  #topTen .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
 <canvas id="game"></canvas>
+
+<section id="board" hidden>
+  <form id="saveForm">
+    <label for="playerName">Enter your name</label>
+    <input id="playerName" type="text" maxlength="20" placeholder="Nickname" autocomplete="off">
+    <button id="saveButton" type="submit">Save</button>
+  </form>
+  <p class="hint">Use a nickname. Don't enter your real name. Scores are public.</p>
+  <p id="saveMessage" role="status"></p>
+  <h2>Top 10</h2>
+  <ol id="topTen"></ol>
+  <p id="topMessage"></p>
+</section>
+
 <script>
 // ===== SETTINGS YOU CAN CHANGE =====
 const BOSSES = [
@@ -56,6 +89,11 @@ const VOLUME = 0.25;           // 0 = silent, 1 = very loud
 const CONTROLS = "Move the mouse to aim, click to shoot";
 const CREDITS = "Made by Raymark Baguio, with help from AI";
 
+// ===== SUPABASE: PASTE YOUR TWO VALUES HERE =====
+const SUPABASE_URL = "PASTE_YOUR_PROJECT_URL_HERE";
+const SUPABASE_KEY = "PASTE_YOUR_PUBLISHABLE_KEY_HERE";   // starts with sb_publishable_, never sb_secret_
+let db = null;                 // connected at the bottom of this file; stays null when offline
+
 // ===== SETUP =====
 // The game world is always 1280 x 720. We scale it to fit the window.
 const W = 1280, H = 720;
@@ -85,6 +123,7 @@ function resize() {
   scale = Math.min(canvas.width / W, canvas.height / H);
   offsetX = (canvas.width - W * scale) / 2;
   offsetY = (canvas.height - H * scale) / 2;
+  placeBoard();
 }
 
 function random(min, max) { return min + Math.random() * (max - min); }
@@ -740,6 +779,97 @@ function gameOverSound() {              // three notes going down
   note("triangle", 262, 196, 0.6, 1, 0.4);
 }
 
+// ===== ONLINE LEADERBOARD =====
+const board = document.getElementById("board");
+const nameBox = document.getElementById("playerName");
+const saveButton = document.getElementById("saveButton");
+const saveMessage = document.getElementById("saveMessage");
+const topTen = document.getElementById("topTen");
+const topMessage = document.getElementById("topMessage");
+let boardRound = 0;            // goes up every round, so late answers from an old round are ignored
+
+// Keeps the card to the right of the end screen, at the same scale as the game.
+function placeBoard() {
+  const sharp = window.devicePixelRatio || 1;
+  const x = (offsetX + 956 * scale) / sharp, y = (offsetY + 40 * scale) / sharp;
+  board.style.transform = "translate(" + x + "px, " + y + "px) scale(" + scale / sharp + ")";
+}
+
+// Runs a Supabase request, but gives up after 10 seconds. Never crashes the game.
+async function askSupabase(request) {
+  if (!db) return { error: new Error("Supabase is not connected") };
+  const stop = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; stop.abort(); }, 10000);
+  try {
+    const answer = await request().abortSignal(stop.signal);
+    return { data: answer.data, error: answer.error, timedOut };
+  } catch (error) {
+    return { error, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Called when a round ends: a fresh Save button and the newest top 10.
+function openBoard() {
+  boardRound++;
+  saveButton.disabled = false;
+  saveMessage.textContent = "";
+  topTen.replaceChildren();
+  showTopTen();
+}
+
+async function showTopTen() {
+  const round = boardRound;
+  topMessage.textContent = "Loading...";
+  const { data, error } = await askSupabase(() => db.from("high_scores")
+    .select("player_name, score")
+    .order("score", { ascending: false })
+    .order("created_at", { ascending: true })
+    .limit(10));
+  if (round !== boardRound) return;
+  if (error) {
+    console.error("Could not load the top 10:", error);
+    topMessage.textContent = "Couldn't load the top 10 right now.";
+    return;
+  }
+  topMessage.textContent = data.length ? "" : "No scores yet. Be the first!";
+  topTen.replaceChildren(...data.map((row, i) => {
+    const item = document.createElement("li"), name = document.createElement("span"), points = document.createElement("span");
+    name.className = "name";
+    name.textContent = (i + 1) + ". " + row.player_name;   // textContent: names are only ever plain text
+    points.textContent = row.score;
+    item.append(name, points);
+    return item;
+  }));
+}
+
+async function saveScore(event) {
+  event.preventDefault();      // stops the page from reloading
+  if (saveButton.disabled || screen !== "over") return;
+  const name = nameBox.value.trim();
+  if (!name) { saveMessage.textContent = "Please type a nickname first."; return; }
+
+  const round = boardRound, finalScore = score;
+  saveButton.disabled = true;  // one save per round
+  saveMessage.textContent = "Saving...";
+  const { error, timedOut } = await askSupabase(() => db.from("high_scores")
+    .insert({ player_name: name, score: finalScore }));
+  if (error) console.error("Could not save the score:", error);
+  if (round !== boardRound) return;
+  if (error) {
+    saveMessage.textContent = "Couldn't save right now. Your score: " + finalScore + ".";
+    // Let the player try again, unless it timed out: then the score may already be saved.
+    saveButton.disabled = Boolean(timedOut);
+    return;
+  }
+  saveMessage.textContent = "Saved!";
+  showTopTen();
+}
+
+document.getElementById("saveForm").addEventListener("submit", saveScore);
+
 // ===== GAME ACTIONS =====
 function startRound() {                 // also used by Restart and Play again
   screen = "playing";
@@ -758,6 +888,7 @@ function endRound() {
   mosquitoes = [];
   effects = [];
   gameOverSound();
+  openBoard();
 }
 
 function openShop() {
@@ -858,6 +989,7 @@ function frame(now) {
   // On a phone-sized window, show the message and pause the round.
   const tooSmall = isTooSmall();
   canvas.style.cursor = tooSmall ? "default" : "none";
+  board.hidden = tooSmall || screen !== "over";
   if (tooSmall) {
     ctx.lineCap = ctx.lineJoin = "round";
     drawPhoneMessage();
@@ -905,6 +1037,17 @@ loadWallet();
 OFFICES.forEach(makePicture);
 resize();
 requestAnimationFrame(frame);
+</script>
+
+<!-- Supabase loads after the game, so the game still starts if this fails. -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+try {
+  if (SUPABASE_KEY.startsWith("sb_secret_")) console.error("Wrong key! Use the sb_publishable_ key, never the secret one.");
+  else if (window.supabase && SUPABASE_URL.startsWith("http")) db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+} catch (error) {
+  console.error("Could not connect to Supabase:", error);
+}
 </script>
 </body>
 </html>
